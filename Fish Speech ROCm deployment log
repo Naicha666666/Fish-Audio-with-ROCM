@@ -1,0 +1,60 @@
+Fish Speech ROCm Deployment LogDate: 2026-04-26 ~ 2026-04-27Goal: Run Fish Speech S2-Pro on AMD Radeon AI PRO R9700 (ROCm)Status: ✅ Deployment SuccessfulI. Initial Environment CheckSystem ConfigurationCPU: Intel Core Ultra 7 265KRAM: 91GBGPU 1: NVIDIA GeForce RTX 3070 (8GB VRAM)GPU 2: AMD Radeon AI PRO R9700 (32GB VRAM, Navi 48/gfx1201)Docker: 29.1.3 (No buildx/buildkit)ROCm: 7.2.1 (Installed on the host)Key FindingsNVIDIA Container Toolkit is not installed, so Docker cannot use the NVIDIA GPU.The RTX 3070 only has 8GB of VRAM and cannot run Fish Speech S2-Pro (~17GB required).The AMD graphics card has 32GB of VRAM, but Fish Speech does not officially support ROCm.II. CPU Mode Deployment (Reference)2.1 Pull Official ImageBashdocker pull fishaudio/fish-speech:latest
+2.2 Create Management ScriptsDirectory: ~/fish-speech-docker/docker-compose.ymlstart.sh / stop.sh2.3 Download S2-Pro ModelBash# Download using the HuggingFace mirror site
+HF_ENDPOINT=https://hf-mirror.com
+Model Size: ~10GB
+Save Location: ~/fish-speech-docker/checkpoints/s2-pro/
+2.4 Start CPU ModeBash./start.sh
+# WebUI: http://localhost:7860
+Issue: The model directory permissions were set to root, so the ubuntu user (UID 1000) inside the container could not read them.Solution: chmod -R a+rX checkpoints/s2-proResult: CPU mode ran successfully but was extremely slow (~5 seconds/token).III. System Monitoring ScriptCreated ~/monitor.sh to simultaneously monitor:CPU load / Memory usageNVIDIA GPU (nvidia-smi)AMD GPU (rocm-smi)Top 5 processesBash~/monitor.sh [refresh interval in seconds]
+IV. ROCm Support Challenges ✅4.1 DecisionThe official repository does not support ROCm, but GitHub Issue #1246 showed that the community had a viable workaround.Decided to adapt it based on the RX 9070 (RDNA4) + ROCm 7.2 architecture.4.2 Source Code PreparationBashgit clone https://github.com/fishaudio/fish-speech.git fish-speech-rocm
+4.3 Code Modifications(1) Hardcoded .cuda() ReplacementPlaintextfish_speech/models/dac/modded_dac.py:1018
+  model.cuda() → model.to("cuda")
+
+fish_speech/models/dac/modded_dac.py:1024
+  .cuda() → .to("cuda")
+
+tools/vqgan/extract_vq.py:108
+  wav.cuda() → wav.to("cuda")
+(2) pyproject.toml ModificationsAdded rocm72 extra.Added pytorch-rocm72 index (https://download.pytorch.org/whl/rocm7.2).Modified core torch dependency to torch>=2.0.0,<2.12.0 (compatible with ROCm 2.11.0).Modified torchaudio to torchaudio>=2.0.0,<2.12.0.(3) Dockerfile Modifications (Core Challenge)Added ROCm base image stage:DockerfileFROM rocm/dev-ubuntu-24.04:7.2 AS base-rocm
+ENV UV_EXTRA=rocm72
+Handled missing BuildKit:Original Dockerfile used --mount=type=cache, which requires BuildKit.The current Docker installation lacked the buildx component.Solution: Removed all --mount=type=cache instructions.Handled uv.lock conflicts:The original uv.lock locked the CUDA version (torch 2.8.0).uv sync --frozen could not resolve triton-rocm under ROCm.Solution: Switched to uv pip install directly for the ROCm build.ROCm dependency installation logic:DockerfileRUN uv venv && \
+    uv pip install torch==2.11.0+rocm7.2 torchaudio==2.11.0+rocm7.2 \
+        --index-url https://download.pytorch.org/whl/rocm7.2
+Prevented uv pip install -e . from overwriting PyTorch:The original pyproject.toml had torch>=2.0.0 with no upper limit.uv pip install -e . would automatically upgrade to the latest CUDA version (2.8.0+cu128).Solution: Added a version upper limit of <2.12.0.Handled uv run runtime dependency resolution failures:start_webui.sh originally used uv run tools/run_webui.py.uv run tries to re-resolve pyproject.toml dependencies, causing conflicts with the installed ROCm torch.Solution: Modified the startup script to check for .venv and directly use .venv/bin/python if found.Bashif [ -d "/app/.venv" ]; then
+  PYTHON=/app/.venv/bin/python
+else
+  PYTHON="uv run"
+fi
+exec ${PYTHON} tools/run_webui.py ...
+4.4 Build ImageBashcd ~/fish-speech-rocm
+docker build \
+    -f docker/Dockerfile \
+    --build-arg BACKEND=rocm \
+    --build-arg UV_EXTRA=rocm72 \
+    --target webui \
+    -t fish-speech-webui:rocm .
+Build Result: ✅ Successfully tagged fish-speech-webui:rocmV. Runtime Troubleshooting5.1 Device Permission Issue (Critical)Plaintextrocminfo: Unable to open /dev/kfd read-write: Permission denied
+Root Cause: /dev/kfd is assigned to group 991 inside the container, and the container user was not added to this group.Solution: Added --group-add 991 during startup.5.2 PyTorch Version OverwrittenDetected PyTorch version 2.8.0+cu128 (CUDA version) instead of the ROCm version inside the container.Root Cause: uv pip install -e . upgraded torch.Solution: Added an upper limit <2.12.0 for torch in pyproject.toml.5.3 uv run Dependency Resolution FailureAt runtime, uv run attempted to parse uv.lock / pyproject.toml, conflicting with the ROCm torch.Solution: Modified start_webui.sh to run directly using .venv/bin/python when .venv is present.VI. Deployment Results ✅Startup CommandsCPU Version (Existing)Bashcd ~/fish-speech-docker
+./start.sh      # http://localhost:7860
+./stop.sh
+ROCm Version (Successfully Deployed)Bashcd ~/fish-speech-rocm
+docker run -d \
+  --name fish-speech-rocm \
+  -p 7861:7860 \
+  -v ~/fish-speech-docker/checkpoints:/app/checkpoints \
+  -v $(pwd)/references:/app/references \
+  -e HSA_OVERRIDE_GFX_VERSION=12.0.1 \
+  -e PYTORCH_HIP_ALLOC_CONF="expandable_segments:True" \
+  --device /dev/kfd \
+  --device /dev/dri \
+  --group-add video \
+  --group-add render \
+  --group-add 991 \
+  fish-speech-webui:rocm
+# http://localhost:7861
+Performance ComparisonMetricCPU ModeAMD ROCm GPUImprovementInference Speed0.19 tokens/sec2.31 tokens/sec~12xTime per token~5.3 seconds~0.43 seconds~12xVRAM UsageN/A (CPU)22.48 GB-Warmup Time~141 seconds~12 seconds~12xGPU Recognition ConfirmationPlaintextPyTorch: 2.11.0+rocm7.2
+CUDA/ROCm available: True
+HIP version: 7.2.26015
+GPU: AMD Radeon Graphics
+Memory: 34.2 GB
+WebUI StatusHTTP 200 ✅ http://localhost:7861Gradio WebUI is running normally.VII. File Location SummaryFile/DirectoryDescription~/fish-speech-docker/CPU mode deployment directory~/fish-speech-docker/checkpoints/s2-pro/S2-Pro model (~10GB)~/fish-speech-rocm/ROCm adaptation source code~/fish-speech-rocm/docker/DockerfileModified Dockerfile~/fish-speech-rocm/pyproject.tomlModified dependency configuration~/fish-speech-rocm/start-rocm.shROCm startup script~/monitor.shSystem resource monitoring scriptVIII. Known Issues / TODO[x] Clone source code[x] Modify Dockerfile to add ROCm support[x] Modify pyproject.toml to add ROCm dependencies[x] Fix hardcoded .cuda() calls[x] Handle BuildKit compatibility[x] Build ROCm Docker image[x] Create ROCm startup configuration[x] Verify ROCm PyTorch loads correctly inside the container[x] Verify Fish Speech uses AMD GPU for inference[ ] MIOpen workspace warnings (Does not affect functionality, can be ignored)[ ] expandable_segments not supported on HIP (Does not affect functionality)Final log update time: 2026-04-27Deployment status: Successful
